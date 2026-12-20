@@ -877,6 +877,40 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
         );
     }
 
+    /* ── TorBox settings (`/torbox` page + `/api/torbox`) ─────────────────── */
+    // Trusted-device only, like every other settings write: the key is the
+    // account credential, and a remote caller must hold the server token.
+    if p == "/torbox" || p == "/torbox/" {
+        if let Some(resp) = require_trusted_device(&ctx) {
+            return resp;
+        }
+        return text_response(200, "text/html; charset=utf-8", crate::torbox::SETTINGS_PAGE.to_string());
+    }
+    if p == "/api/torbox" || p == "/api/torbox/test" {
+        if let Some(resp) = require_trusted_device(&ctx) {
+            return resp;
+        }
+        if p == "/api/torbox" && m == "GET" {
+            return json_response(200, &crate::torbox::public_view());
+        }
+        let input: Value = serde_json::from_str(&body_text).unwrap_or_else(|_| serde_json::json!({}));
+        if p == "/api/torbox/test" {
+            let typed = input.get("api_key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let key = if typed.is_empty() { crate::torbox::config().api_key } else { typed };
+            return json_response(200, &crate::torbox::test_key(&key).await);
+        }
+        if m == "POST" {
+            return match crate::torbox::save(&input) {
+                Ok(view) => {
+                    // A new key / filter must apply to the next stream list.
+                    crate::cache::clear(Some("stream"));
+                    json_response(200, &view)
+                }
+                Err(e) => json_response(400, &serde_json::json!({"ok": 0, "error": e})),
+            };
+        }
+    }
+
     if p == "/api/catalog-settings" && m == "POST" {
         // This rewrites `storage/catalog_settings.json`, including
         // `upstream_manifests`. Left open, one anonymous POST points the addon at
@@ -2338,6 +2372,31 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
         return manifest_response(&ctx, &manifest(&ctx).await);
     }
 
+    /* ── /torbox/play — a TorBox stream row, redirected to the CDN ─────────── */
+    if let Some(rest) = addon_path.strip_prefix("/torbox/play/") {
+        if crate::config::public_mode() || ctx.public_code.is_some() || !is_authenticated(&ctx) {
+            return json_response(403, &serde_json::json!({"ok": 0, "error": "TorBox playback is private to this server."}));
+        }
+        let Some(req) = crate::torbox::parse_play_path(rest) else {
+            return not_found_json();
+        };
+        return match crate::torbox::resolve_play(&crate::torbox::config(), &req).await {
+            Ok(link) => redirect(&link),
+            Err(crate::torbox::PlayError::NotReady(msg)) => {
+                let mut resp = json_response(503, &serde_json::json!({"ok": 0, "error": msg}));
+                resp.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("15"),
+                );
+                resp
+            }
+            Err(crate::torbox::PlayError::Failed(msg)) => {
+                log("torbox: play failed", &serde_json::json!({"hash": req.hash, "error": msg}));
+                json_response(502, &serde_json::json!({"ok": 0, "error": msg}))
+            }
+        };
+    }
+
     /* ── /stream ──────────────────────────────────────────────────────────── */
     if let Some(rest) = addon_path.strip_prefix("/stream/") {
         if let Some((type_part, id_part)) = rest.split_once('/') {
@@ -3036,7 +3095,81 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 
 /* ── stream route ─────────────────────────────────────────────────────────── */
 
+/// `/stream/:type/:id` with TorBox rows merged in.
+///
+/// The TorBox lookup is spawned FIRST and runs while the Telegram list is
+/// built, so it adds no latency of its own unless it is slower than the local
+/// path; it is bounded by [`crate::torbox::STREAM_WAIT`]. In "TorBox first"
+/// mode the Telegram lookup is skipped entirely when TorBox has rows.
 async fn handle_stream(state: &Arc<AppState>, ctx: &ReqCtx, item_type: &str, item_id: &str) -> Response {
+    let cfg = crate::torbox::config();
+    // Never in public mode: the rows would spend the operator's account for
+    // every viewer of a shared link.
+    let usable = cfg.active()
+        && !crate::config::public_mode()
+        && ctx.public_code.is_none()
+        && crate::torbox::parse_id(item_type, item_id).is_some();
+    if !usable {
+        return handle_stream_inner(state, ctx, item_type, item_id).await;
+    }
+    let only = cfg.only;
+    let task = tokio::spawn(crate::torbox::streams(
+        cfg,
+        ctx.base_url.clone(),
+        stream_token_segment(crate::config::public_mode(), auth_enabled(), &auth_token()),
+        item_type.to_string(),
+        item_id.to_string(),
+    ));
+    let deadline = tokio::time::Instant::now() + crate::torbox::STREAM_WAIT;
+    if only {
+        let rows = match tokio::time::timeout_at(deadline, task).await {
+            Ok(Ok(rows)) => rows,
+            _ => Vec::new(),
+        };
+        if !rows.is_empty() {
+            let streams = decorate_streams(&ctx.base_url, rows).await;
+            return stremio_json(200, &serde_json::json!({"streams": streams}), "no-store");
+        }
+        return handle_stream_inner(state, ctx, item_type, item_id).await;
+    }
+    let resp = handle_stream_inner(state, ctx, item_type, item_id).await;
+    let rows = match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => {
+            log("torbox: stream task failed", &serde_json::json!({"error": e.to_string()}));
+            Vec::new()
+        }
+        Err(_) => {
+            log("torbox: stream lookup timed out", &serde_json::json!({"id": item_id}));
+            Vec::new()
+        }
+    };
+    if rows.is_empty() {
+        return resp;
+    }
+    let status = resp.status();
+    let bytes = match axum::body::to_bytes(resp.into_body(), 8 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => bytes::Bytes::new(),
+    };
+    let local: Vec<Value> = if status.is_success() {
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("streams").and_then(|s| s.as_array()).cloned())
+            .unwrap_or_default()
+    } else {
+        // A busy origin (503) still gets a playable list from TorBox.
+        Vec::new()
+    };
+    let streams = if local.is_empty() {
+        decorate_streams(&ctx.base_url, rows).await
+    } else {
+        crate::torbox::merge_rows(local, rows)
+    };
+    stremio_json(200, &serde_json::json!({"streams": streams}), "no-store")
+}
+
+async fn handle_stream_inner(state: &Arc<AppState>, ctx: &ReqCtx, item_type: &str, item_id: &str) -> Response {
     // `/stream/*` response cache (300 s), the equivalent of the PHP's
     // `stream_cache_*.json`. Checked BEFORE any origin/upstream work, so a warm
     // list costs one hash lookup. `finish_streams()` fills it.

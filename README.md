@@ -217,6 +217,22 @@ On a tunnelled or remote server the token goes in front: `http://<YOUR-SERVER-IP
 
 Eclipse Music adds it under **Settings** > **Connections** > **Add Connection** > **Addon**. BitChord adds it under **Settings** > **Sources** > **Add addon**, and its Android app only accepts HTTPS, so it needs the tunnel URL rather than the LAN one. Stremio and Nuvio take it in their addon field.
 
+### 4. TorBox (instant debrid streams)
+
+Telegram streams come through rate-limited bots, so big releases can be slow to start and buffer. If you have a [TorBox](https://torbox.app) plan, the server can add **⚡ TorBox** rows to the same stream list. These rows play straight from TorBox's CDN.
+
+1. Open `http://127.0.0.1:8088/torbox` (on a remote server use `http://<SERVER-IP>:8088/<token>/torbox`).
+2. Paste your API key (torbox.app → Settings → API Key), tick **Enable TorBox streams**, and press **Save**. **Test key** checks it against TorBox.
+3. Reopen any IMDb/TMDB title in Nuvio or Stremio. You don't need to reinstall the addon.
+
+Options:
+
+- **TorBox first**: when TorBox has results, the stream list is answered from TorBox alone and the slow Telegram lookup is skipped.
+- **Also show uncached torrents**: off by default. Uncached torrents have to be downloaded by TorBox first, so they don't play instantly.
+- **Extra torrent source**: any Stremio addon that returns `infoHash` rows (for example a Torrentio manifest URL). Its hashes are checked against TorBox's cache and added. If you leave it empty, only TorBox's own search is used (this needs a paid plan).
+
+The key is stored in `storage/torbox.json` and never appears in stream URLs. A row points at `/<token>/torbox/play/...` on your server, which adds the torrent to your TorBox account and redirects the player to the CDN link. TorBox is disabled in public mode, so shared links can't spend your account. For containers, you can use environment variables instead: `TORBOX_API_KEY`, `TORBOX_ONLY=1`, `TORBOX_SOURCE_ADDON`, `TORBOX_MAX_RESULTS`.
+
 ---
 
 ## Server Security & Remote Token Auth
