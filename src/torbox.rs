@@ -223,6 +223,20 @@ fn normalize_addon_base(raw: &str) -> String {
 
 /* ── HTTP ──────────────────────────────────────────────────────────────── */
 
+/// A reqwest error with its cause chain. `Display` alone says only "error
+/// sending request for url (...)", which hides whether it was DNS, TLS, a
+/// refused connection or a timeout.
+fn err_chain(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        src = s.source();
+    }
+    out
+}
+
 async fn api_get(key: &str, url: &str, query: &[(&str, String)]) -> Result<Value, String> {
     let resp = crate::httpc::client()
         .get(url)
@@ -231,7 +245,7 @@ async fn api_get(key: &str, url: &str, query: &[(&str, String)]) -> Result<Value
         .timeout(API_TIMEOUT)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| err_chain(&e))?;
     let status = resp.status().as_u16();
     let body: Value = resp.json().await.map_err(|e| format!("HTTP {status}: {e}"))?;
     if status >= 400 || body.get("success").and_then(|v| v.as_bool()) == Some(false) {
@@ -407,7 +421,7 @@ async fn search_addon(base: &str, item_type: &str, item_id: &str) -> Result<Vec<
         .timeout(API_TIMEOUT)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| err_chain(&e))?;
     let body: Value = resp.json().await.map_err(|e| e.to_string())?;
     let rows = body.get("streams").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     Ok(rows
@@ -850,7 +864,7 @@ async fn create_torrent(key: &str, hash: &str) -> Result<i64, String> {
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| err_chain(&e))?;
     let status = resp.status().as_u16();
     let body: Value = resp.json().await.map_err(|e| format!("HTTP {status}: {e}"))?;
     if let Some(id) = body
