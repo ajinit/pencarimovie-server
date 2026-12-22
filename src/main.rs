@@ -55,6 +55,7 @@ mod split_remux;
 mod storage;
 mod telegram;
 mod thumb;
+mod torbox;
 // The tray lives in the binary (`--tray`), so a folder holding only the
 // executable still gets an icon: no `tray.ps1`, no PowerShell, no loose script.
 // `tray.rs` is the native Windows icon; `tray_unix.rs` drives `yad` on Linux.

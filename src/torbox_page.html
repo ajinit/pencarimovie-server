@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TorBox · PencariMovie</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#e8eaf0; --dim:#9aa3b2; --accent:#4f8cff; --ok:#3ccf7a; --bad:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:560px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  p.lead { color:var(--dim); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin-bottom:16px; }
+  label { display:block; font-weight:600; margin:14px 0 6px; }
+  label:first-child { margin-top:0; }
+  .hint { color:var(--dim); font-size:13px; margin-top:4px; }
+  input[type=text], input[type=password], input[type=number] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--line); background:#0c0e12; color:var(--text); font:inherit; }
+  .row { display:flex; align-items:flex-start; gap:10px; margin:12px 0; }
+  .row input { margin-top:4px; width:18px; height:18px; }
+  .row div { flex:1; }
+  .btns { display:flex; gap:10px; flex-wrap:wrap; margin-top:18px; }
+  button { border:0; border-radius:8px; padding:10px 16px; font:inherit; font-weight:600; cursor:pointer; background:var(--accent); color:#fff; }
+  button.secondary { background:#2a2f3a; color:var(--text); }
+  #status { margin-top:14px; min-height:22px; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  code { background:#0c0e12; padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>⚡ TorBox</h1>
+  <p class="lead">Add instant TorBox streams to your PencariMovie addon in Nuvio and Stremio. TorBox rows play from TorBox's CDN instead of Telegram, so they start fast and don't buffer.</p>
+
+  <div class="card">
+    <label for="key">TorBox API key</label>
+    <input id="key" type="password" autocomplete="off" placeholder="Paste your key from torbox.app/settings">
+    <div class="hint" id="keyinfo">Find it at torbox.app → Settings → API Key. The key stays on this server and never appears in stream links.</div>
+
+    <div class="row"><input type="checkbox" id="enabled"><div><b>Enable TorBox streams</b><div class="hint">Adds ⚡ TorBox rows above the Telegram rows for IMDb/TMDB titles.</div></div></div>
+    <div class="row"><input type="checkbox" id="only"><div><b>TorBox first (skip Telegram when TorBox has results)</b><div class="hint">The fastest stream list: the slow Telegram lookup only runs when TorBox has nothing.</div></div></div>
+    <div class="row"><input type="checkbox" id="include_uncached"><div><b>Also show uncached torrents</b><div class="hint">These are not instant: TorBox has to download them first. Leave off for fast playback.</div></div></div>
+
+    <label for="max">Maximum TorBox rows per title</label>
+    <input id="max" type="number" min="1" max="50" value="15">
+
+    <label for="addon">Extra torrent source (optional)</label>
+    <input id="addon" type="text" placeholder="e.g. https://torrentio.strem.fun/manifest.json">
+    <div class="hint">Any Stremio addon that returns torrent (<code>infoHash</code>) streams. Its results are checked against TorBox's cache. Leave empty to use only TorBox's own search.</div>
+
+    <div class="btns">
+      <button id="save">Save</button>
+      <button class="secondary" id="test">Test key</button>
+      <button class="secondary" id="clear">Remove key</button>
+    </div>
+    <div id="status"></div>
+  </div>
+  <p class="hint">After saving, reopen a title in Nuvio. No addon reinstall needed.</p>
+</main>
+<script>
+(function () {
+  // Keep any /<token> prefix this page was opened under, so the API calls
+  // authenticate the same way on a tunnel or remote host.
+  var prefix = location.pathname.replace(/\/torbox\/?$/, '');
+  var $ = function (id) { return document.getElementById(id); };
+  function status(msg, ok) { var s = $('status'); s.textContent = msg; s.className = ok === undefined ? '' : (ok ? 'ok' : 'bad'); }
+  function api(path, body) {
+    return fetch(prefix + path, body === undefined ? { credentials: 'same-origin' } : {
+      method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    }).then(function (r) { return r.json(); });
+  }
+  function render(v) {
+    if (!v || !v.ok) { status((v && (v.message || v.error)) || 'Could not load settings.', false); return; }
+    $('enabled').checked = !!v.enabled;
+    $('only').checked = !!v.only;
+    $('include_uncached').checked = !!v.include_uncached;
+    $('max').value = v.max_results || 15;
+    $('addon').value = v.source_addon || '';
+    $('key').value = '';
+    $('key').placeholder = v.configured ? ('Saved key ' + v.key_hint + (v.key_source === 'environment' ? ' (from TORBOX_API_KEY)' : '') + ' (leave empty to keep it)') : 'Paste your key from torbox.app/settings';
+  }
+  api('/api/torbox').then(render).catch(function () { status('Could not reach the server.', false); });
+  $('save').onclick = function () {
+    status('Saving…');
+    api('/api/torbox', {
+      api_key: $('key').value.trim(),
+      enabled: $('enabled').checked || $('key').value.trim() !== '',
+      only: $('only').checked,
+      include_uncached: $('include_uncached').checked,
+      max_results: parseInt($('max').value, 10) || 15,
+      source_addon: $('addon').value.trim()
+    }).then(function (v) { render(v); if (v.ok) status('Saved.', true); }).catch(function () { status('Save failed.', false); });
+  };
+  $('test').onclick = function () {
+    status('Testing…');
+    api('/api/torbox/test', { api_key: $('key').value.trim() }).then(function (v) {
+      if (v.ok) status('Key works' + (v.email ? ' for ' + v.email : '') + (v.plan !== null && v.plan !== undefined ? ' (plan ' + v.plan + ')' : '') + '.', true);
+      else status('TorBox said: ' + (v.error || v.message || 'error'), false);
+    }).catch(function () { status('Test failed.', false); });
+  };
+  $('clear').onclick = function () {
+    if (!confirm('Remove the saved TorBox key from this server?')) return;
+    api('/api/torbox', { clear_key: true, enabled: false }).then(function (v) { render(v); if (v.ok) status('Key removed.', true); });
+  };
+})();
+</script>
+</body>
+</html>
